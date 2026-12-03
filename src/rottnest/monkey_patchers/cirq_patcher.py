@@ -41,6 +41,37 @@ from .cirq_single_qubit_measure import SingleQubitMeasure
 
 MIN_SEQUENCE_LEN = 5
 
+# Rotation exponents are in units of pi. An exponent within ANGLE_TOL of a multiple
+# of 1/4 (mod 2) is read as exactly that multiple, so floating-point noise such as
+# 0.49999999999999994 or 1.0000000000000002 still parses as S or Z, and equivalent
+# forms such as 1.5 (= -0.5) or -0.0 are recognised.
+ANGLE_TOL = 1e-12
+
+
+def _eighth_turns(exponent):
+    '''
+    Returns k in 0..7 when exponent is k/4 (mod 2) to within ANGLE_TOL, else None.
+    Even k are Clifford angles (I, S, Z, Sdag); odd k are T angles.
+    Symbolic exponents return None.
+    '''
+    try:
+        quarters = float(exponent) * 4
+    except TypeError:
+        return None
+    k = round(quarters)
+    if abs(quarters - k) > 4 * ANGLE_TOL:
+        return None
+    return k % 8
+
+
+def _rz_exponent(exponent):
+    '''
+    Exponent an Rz is tagged with. T angles are snapped to exactly k/4 in [0, 2)
+    so that equivalent T angles share one tag; any other angle is left as given.
+    '''
+    k = _eighth_turns(exponent)
+    return exponent if k is None else k / 4
+
 # Meeting interface spec
 # This dict should always be empty
 hash_function_patchers = {} | cirq_hashes.TARGETS
@@ -162,15 +193,7 @@ def Y_to_Z(fn):
 
 def x_pow():
     '''
-    x_pow gate wrapper
-    '''
-    exponent_map = {
-        1.0: _Z_gate,
-        0.5: _S_gate,
-        -0.5: _Sdag_gate
-    }
-    '''
-       x_pow adapter
+       x_pow adapter, also used for cirq.Rx
     '''
     def _wrap(
         _,  # Look...
@@ -179,33 +202,26 @@ def x_pow():
         qubit_labels: QubitLabelTracker,
         rz_tags: RzTagTracker):
 
-        fn = X_to_Z(exponent_map.get(self.gate.exponent, _rz_gate))
-        fn(self, operation_sequence, qubit_labels, rz_tags)
+        fn = _z_rotation(self.gate.exponent)
+        if fn is not _identity:
+            X_to_Z(fn)(self, operation_sequence, qubit_labels, rz_tags)
 
     return _wrap, 3
 
 def y_pow():
     '''
-    y_pow gate wrapper
+       y_pow adapter, also used for cirq.Ry
     '''
-    exponent_map = {
-            1.0: _Z_gate,
-            0.5: _S_gate,
-            -0.5: _Sdag_gate
-        }
-
     def _wrap(
         _,  # Look...
         self,
         operation_sequence: OperationSequence,
         qubit_labels: QubitLabelTracker,
         rz_tags: RzTagTracker):
-        # Direct comparison to 1 is bad
 
-        # Less efficient but skips switches
-
-        fn = Y_to_Z(exponent_map.get(self.gate.exponent, _rz_gate))
-        fn(self, operation_sequence, qubit_labels, rz_tags)
+        fn = _z_rotation(self.gate.exponent)
+        if fn is not _identity:
+            Y_to_Z(fn)(self, operation_sequence, qubit_labels, rz_tags)
 
     return _wrap, 5
 
@@ -258,7 +274,7 @@ def _rz_gate(self, operation_sequence, qubit_labels, rz_tags):
     '''
     Rz gate appender
     '''
-    tag = rz_tags.get(self.gate.exponent, None)
+    tag = rz_tags.get(_rz_exponent(self.gate.exponent), None)
     target = qubit_labels.gets(*self.qubits)[0]
 
     operation_sequence.append(
@@ -266,18 +282,31 @@ def _rz_gate(self, operation_sequence, qubit_labels, rz_tags):
         target, tag
     )
 
+def _identity(self, operation_sequence, qubit_labels, rz_tags):
+    '''
+    Identity rotation: appends nothing
+    '''
+
+# Z rotations by k/4 (units of pi) for even k are Cliffords
+_CLIFFORD_Z_ROTATIONS = {
+    0: _identity,
+    2: _S_gate,
+    4: _Z_gate,
+    6: _Sdag_gate,
+}
+
+def _z_rotation(exponent):
+    '''
+    Appender for a Z rotation by exponent (units of pi, mod 2).
+    Clifford angles map to I, S, Z or Sdag; any other angle is an Rz.
+    '''
+    return _CLIFFORD_Z_ROTATIONS.get(_eighth_turns(exponent), _rz_gate)
+
 def z_pow():
     '''
-    z_pow appender
-    Maps to an Rz
+    z_pow appender, also used for cirq.Rz and cirq.T
+    Maps to a Clifford for Clifford angles, otherwise an Rz
     '''
-    # Indirection table for pre-set angles
-    exponent_map = {
-        1.0: _Z_gate,
-        0.5: _S_gate,
-        -0.5: _Sdag_gate
-    }
-
     def _wrap(
         gate,
         self,
@@ -285,113 +314,16 @@ def z_pow():
         qubit_labels: QubitLabelTracker,
         rz_tags: RzTagTracker):
 
-        fn = exponent_map.get(self.gate.exponent, _rz_gate)
+        fn = _z_rotation(self.gate.exponent)
         fn(self, operation_sequence, qubit_labels, rz_tags)
 
     return _wrap, 1
 
-def rz():
-    '''
-        Rz gate
-        # number of qubits
-        # number of gates
-        # number of Rz gates
-    '''
-    def _wrap(
-        gate,  # Look...
-        self,
-        operation_sequence: OperationSequence,
-        qubit_labels: QubitLabelTracker,
-        rz_tags: RzTagTracker):
-
-        tag = rz_tags.get(self.gate.exponent, None)
-        target = qubit_labels.gets(*self.qubits)[0]
-
-        # print(f"Angle: {self.gate.exponent}")
-        operation_sequence.append(
-            cabaliser_gates.RZ,
-            target, tag
-        )
-    return _wrap, 1
-
-def rx():
-    '''
-        Rx gate
-        # number of qubits
-        # number of gates
-        # number of Rz gates
-    '''
-    def _wrap(
-        gate,  # Look...
-        self,
-        operation_sequence: OperationSequence,
-        qubit_labels: QubitLabelTracker,
-        rz_tags: RzTagTracker):
-
-        tag = rz_tags.get(self.gate.exponent, None)
-        target = qubit_labels.gets(*self.qubits)[0]
-
-        operation_sequence.append(
-            cabaliser_gates.H,
-            target
-        )
-
-        operation_sequence.append(
-            cabaliser_gates.RZ,
-            target, tag
-        )
-
-        operation_sequence.append(
-            cabaliser_gates.H,
-            target
-        )
-
-    return _wrap, 3
-
-
-def ry():
-    '''
-        Ry gate
-        # number of qubits
-        # number of gates
-        # number of Rz gates
-    '''
-    def _wrap(
-        gate,
-        self,
-        operation_sequence: OperationSequence,
-        qubit_labels: QubitLabelTracker,
-        rz_tags: RzTagTracker):
-
-        tag = rz_tags.get(self.gate.exponent, None)
-        target = qubit_labels.gets(*self.qubits)[0]
-
-        operation_sequence.append(
-            cabaliser_gates.S,
-            target
-        )
-
-        operation_sequence.append(
-            cabaliser_gates.H,
-            target
-        )
-
-        operation_sequence.append(
-            cabaliser_gates.RZ,
-            target, tag
-        )
-
-        operation_sequence.append(
-            cabaliser_gates.H,
-            target
-        )
-
-        operation_sequence.append(
-            cabaliser_gates.Sdag,
-            target
-        )
-
-    return _wrap, 5
+# cirq.Rx/Ry/Rz differ from X/Y/ZPowGate only by a global phase, and their exponent
+# is rads / pi, so they share the same adapters (including the Clifford-angle checks).
+rz = z_pow
+rx = x_pow
+ry = y_pow
 
 
 def swap():
